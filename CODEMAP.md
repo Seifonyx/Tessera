@@ -38,6 +38,7 @@ Read this before searching code. Update it when files are added, moved or remove
 
 ## tools/
 - `check-health.ps1` - post-reboot health check.
+- `fix-background-apps.ps1` - (admin) stops Task Scheduler killing Windhawk on battery; no auto-restart for updates while signed in.
 - `debug-output-listener.ps1` - captures OutputDebugString from Tessera.
 - `download-pdb.ps1` - fetches symbols for debugging.
 - `measure-slide.ps1`, `trace-focus-and-slide.ps1`, `test-open-close.ps1`, `refocus-claude.ps1` - animation/focus test helpers.
