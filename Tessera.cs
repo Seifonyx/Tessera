@@ -2677,7 +2677,51 @@ namespace Tessera
         // Clicking the taskbar Start button while the menu is open first takes focus away (which closes the menu), and only
         // then does explorer ask to open Start. Without this, that click would close the menu and immediately reopen it.
         DateTime autoHidAt = DateTime.MinValue;
-        public void Toggle() { Toggle(false); }   // the Windhawk mod's requests: Start button clicks
+        public void Toggle()   // the Windhawk mod's requests: Start button clicks
+        {
+            if (DateTime.UtcNow < ignoreClickUntil) { ignoreClickUntil = DateTime.MinValue; return; }   // our own reset below
+            Toggle(false);
+        }
+
+        // The taskbar Start button is a toggle: a click switches it on before the Windhawk mod hands the click to this menu,
+        // and only the Windows Start menu closing switches it off again. So when this menu was opened by a click and closed
+        // some other way, the button stayed lit with nothing open. A moment after closing, switch it off; Windows counts
+        // that as a click, so the one request it sends here is ignored.
+        DateTime ignoreClickUntil = DateTime.MinValue;
+        bool openingWindowsStart;
+        AutomationElement startBtn;
+
+        void ResetStartButton()
+        {
+            if (!Hooks.ModActive || openingWindowsStart) return;
+            ThreadPool.QueueUserWorkItem(_ =>
+            {
+                Thread.Sleep(600);   // let a closing click on the Start button itself land first (it switches the button off)
+                try
+                {
+                    if (IsOpen || openingWindowsStart) return;
+                    var btn = startBtn;
+                    if (btn == null)
+                    {
+                        IntPtr tray = FindWindow("Shell_TrayWnd", null);
+                        if (tray == IntPtr.Zero) return;
+                        btn = startBtn = AutomationElement.FromHandle(tray).FindFirst(TreeScope.Descendants,
+                            new PropertyCondition(AutomationElement.AutomationIdProperty, "StartButton"));
+                        if (btn == null) return;
+                    }
+                    var tp = (TogglePattern)btn.GetCurrentPattern(TogglePattern.Pattern);
+                    if (tp.Current.ToggleState != ToggleState.On || IsOpen) return;
+                    ignoreClickUntil = DateTime.UtcNow.AddMilliseconds(1500);
+                    var fg = GetForegroundWindow();
+                    tp.Toggle();
+                    // switching it moves the keyboard to the taskbar: give it back to the app that had it
+                    for (int i = 0; i < 10 && GetForegroundWindow() == fg; i++) Thread.Sleep(20);
+                    if (!IsOpen && fg != IntPtr.Zero && GetForegroundWindow() != fg && IsWindow(fg) && !SetForegroundWindow(fg))
+                    { Hooks.TapAlt(); SetForegroundWindow(fg); }
+                }
+                catch { startBtn = null; }   // explorer restarted: look the button up again next time
+            });
+        }
 
         public void Toggle(bool keyboard)
         {
@@ -2775,6 +2819,7 @@ namespace Tessera
         {
             if (!IsOpen) return;
             IsOpen = false; watch.Stop();
+            ResetStartButton();
             if (returnFocus)
             {
                 var p = prevFg;
@@ -2917,7 +2962,7 @@ namespace Tessera
             user.MouseLeftButtonUp += (s, e) => { HideMenu(); Process.Start("ms-settings:yourinfo"); };
             fg.Children.Add(user);
             var btns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
-            btns.Children.Add(IconButton("⊞", "Windows' own Start menu", false, () => { HideMenu(); Hooks.OpenWindowsStart(); }));
+            btns.Children.Add(IconButton("⊞", "Windows' own Start menu", false, () => { openingWindowsStart = true; HideMenu(); Hooks.OpenWindowsStart(); ThreadPool.QueueUserWorkItem(_ => { Thread.Sleep(1500); openingWindowsStart = false; }); }));
             btns.Children.Add(IconButton("", "File Explorer", true, () => { HideMenu(); Process.Start("explorer.exe"); }));
             btns.Children.Add(IconButton("", "Settings", true, () => { HideMenu(); Process.Start("ms-settings:"); }));
             Border power = null;
@@ -3741,7 +3786,39 @@ namespace Tessera
             return m;
         }
 
-        static bool CanAdmin(AppEntry a) { if (a.Path != null) { try { return File.Exists(a.Path); } catch { return false; } } return !a.Id.Contains("!") && !a.Id.Contains("://"); }
+        // Offer "Run as administrator" wherever Windows' own Start does: files that exist, and for Start menu apps whatever
+        // the shell lists as a verb (Terminal, Notepad and other Store apps included; apps whose path has a "!" too).
+        static readonly Dictionary<string, bool> adminVerb = new Dictionary<string, bool>();
+        static bool CanAdmin(AppEntry a)
+        {
+            if (a.Path != null) { try { return File.Exists(a.Path); } catch { return false; } }
+            if (a.Id == null || a.Id.Contains("://") || a.Act != null) return false;
+            bool ok;
+            lock (adminVerb) if (adminVerb.TryGetValue(a.Id, out ok)) return ok;
+            ok = !a.Id.Contains("!");   // if the shell can't be asked: the old rule
+            try
+            {
+                const BindingFlags Call = BindingFlags.InvokeMethod, Get = BindingFlags.GetProperty;
+                var sh = Activator.CreateInstance(Type.GetTypeFromProgID("Shell.Application"));
+                var ns = sh.GetType().InvokeMember("NameSpace", Call, null, sh, new object[] { "shell:AppsFolder" });
+                var item = ns == null ? null : ns.GetType().InvokeMember("ParseName", Call, null, ns, new object[] { a.Id });
+                if (item != null)
+                {
+                    ok = false;
+                    var verbs = item.GetType().InvokeMember("Verbs", Call, null, item, null);
+                    int n = (int)verbs.GetType().InvokeMember("Count", Get, null, verbs, null);
+                    for (int i = 0; i < n && !ok; i++)
+                    {
+                        var v = verbs.GetType().InvokeMember("Item", Call, null, verbs, new object[] { i });
+                        var name = (string)v.GetType().InvokeMember("Name", Get, null, v, null);
+                        ok = name != null && name.Replace("&", "").Equals("Run as administrator", StringComparison.OrdinalIgnoreCase);
+                    }
+                }
+            }
+            catch { }
+            lock (adminVerb) adminVerb[a.Id] = ok;
+            return ok;
+        }
 
         ContextMenu FileMenu(AppEntry a)
         {
