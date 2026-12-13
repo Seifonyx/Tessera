@@ -243,8 +243,12 @@ namespace Tessera
         // "build.bat" -> "build"; names whose extension isn't an executable one ("Node.js") are left alone
         public static string StripExt(string name)
         {
-            string ext = System.IO.Path.GetExtension(name);
-            return !string.IsNullOrEmpty(ext) && IsExt(ext) ? name.Substring(0, name.Length - ext.Length) : name;
+            // not Path.GetExtension: names (bookmarks, window titles, settings) can hold characters a path can't, and it throws
+            if (string.IsNullOrEmpty(name)) return name ?? "";
+            int dot = name.LastIndexOf('.');
+            if (dot <= 0 || name.IndexOfAny(new[] { '\\', '/' }, dot) >= 0) return name;
+            string ext = name.Substring(dot);
+            return IsExt(ext) ? name.Substring(0, dot) : name;
         }
 
         static AppEntry Make(string path, string name, string detail, int source)
@@ -4189,6 +4193,12 @@ namespace Tessera
             Shell.IconUnits = settings.IconUnits;
             var win = new StartWindow(new Config(Path.Combine(Dir, "categories.txt")), settings);
             new WindowInteropHelper(win).EnsureHandle();
+            // one bad entry (a search result, an icon) must never take the whole menu down: log it and carry on
+            win.Dispatcher.UnhandledException += (s, e) =>
+            {
+                StartWindow.Log("error kept running: " + e.Exception.GetType().Name + ": " + e.Exception.Message + "\r\n" + e.Exception.StackTrace);
+                e.Handled = true;
+            };
             var toggleKeyEvent = new EventWaitHandle(false, EventResetMode.AutoReset, ToggleKeyName);
 
             Hooks.Toggle = keyboard => win.Dispatcher.BeginInvoke(new Action(() => win.Toggle(keyboard)));
